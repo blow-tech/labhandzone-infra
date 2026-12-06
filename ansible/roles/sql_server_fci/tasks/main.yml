@@ -21,40 +21,65 @@
       running this role — see the root README's SQL Server FCI section.
   when: not setup_exe_check.stat.exists
 
-- name: Template ConfigurationFile.ini for InstallFailoverCluster (sql01)
-  ansible.windows.win_template:
-    src: ConfigurationFile-InstallFailoverCluster.ini.j2
-    dest: 'C:\Windows\Temp\ConfigurationFile.ini'
-  when: sql_server_fci_action == "InstallFailoverCluster"
-
-- name: Template ConfigurationFile.ini for AddNode (sql02)
-  ansible.windows.win_template:
-    src: ConfigurationFile-AddNode.ini.j2
-    dest: 'C:\Windows\Temp\ConfigurationFile.ini'
-  when: sql_server_fci_action == "AddNode"
+- name: Validate SQL FCI action
+  ansible.builtin.assert:
+    that: sql_server_fci_action in ['InstallFailoverCluster', 'AddNode']
 
 - name: Check whether this instance is already installed
   ansible.windows.win_service_info:
-    name: "MSSQLSERVER"
+    name: "{{ 'MSSQLSERVER' if sql_server_instance_name == 'MSSQLSERVER' else 'MSSQL$' ~ sql_server_instance_name }}"
   register: sql_service_check
 
-- name: Run SQL Server setup (this takes several minutes — no live progress output)
-  ansible.windows.win_command: >
-    {{ sql_server_media_path }}\setup.exe
-    /ConfigurationFile=C:\Windows\Temp\ConfigurationFile.ini
-  register: sql_setup_result
-  when: sql_service_check.services | length == 0
-  # Setup logs its own detailed log under
-  # C:\Program Files\Microsoft SQL Server\<version>\Setup Bootstrap\Log\
-  # on the target — check there first if this task fails; the Ansible
-  # return code alone won't explain a setup.exe failure in useful detail.
-  failed_when: sql_setup_result.rc is defined and sql_setup_result.rc not in [0, 3010]
+- name: Install SQL FCI with restricted temporary configuration
+  when: sql_service_check.services | length == 0 and not ansible_check_mode
+  block:
+    - name: Allocate unique temporary directory
+      ansible.windows.win_tempfile:
+        state: directory
+        suffix: sql-fci
+      register: sql_config_dir
 
-- name: Reboot if setup requested it (rc 3010)
+    - name: Restrict temporary directory access before writing credentials
+      ansible.windows.win_powershell:
+        parameters:
+          Path: "{{ sql_config_dir.path }}"
+        script: |
+          param([string]$Path)
+          $ErrorActionPreference = 'Stop'
+          $acl = Get-Acl -LiteralPath $Path
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRuleAll($rule) }
+          foreach ($sid in @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique) {
+              $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+              $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+              $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $Path -AclObject $acl
+
+    - name: Write SQL setup configuration
+      ansible.windows.win_template:
+        src: "ConfigurationFile-{{ sql_server_fci_action }}.ini.j2"
+        dest: "{{ sql_config_dir.path }}\\ConfigurationFile.ini"
+      no_log: true
+      diff: false
+
+    - name: Run SQL Server setup
+      ansible.windows.win_command:
+        argv:
+          - "{{ sql_server_media_path }}\\setup.exe"
+          - "/ConfigurationFile={{ sql_config_dir.path }}\\ConfigurationFile.ini"
+      register: sql_setup_result
+      no_log: true
+      failed_when: sql_setup_result.rc not in [0, 3010]
+
+  always:
+    - name: Remove temporary directory and credential configuration
+      ansible.windows.win_file:
+        path: "{{ sql_config_dir.path }}"
+        state: absent
+      when: sql_config_dir is defined and sql_config_dir.path is defined
+      no_log: true
+
+- name: Reboot if setup requested it
   ansible.windows.win_reboot:
-  when: sql_setup_result is defined and sql_setup_result.rc is defined and sql_setup_result.rc == 3010
-
-- name: Clean up ConfigurationFile.ini (contains service account passwords)
-  ansible.windows.win_file:
-    path: 'C:\Windows\Temp\ConfigurationFile.ini'
-    state: absent
+  when: sql_setup_result is defined and sql_setup_result.rc | default(-1) == 3010
