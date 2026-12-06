@@ -45,53 +45,57 @@
 # only to give the .vhdx files somewhere to live on fs01, not to format
 # the virtual disks' own contents. So sql01 (the first node to connect)
 # genuinely does need to initialize + format them here.
-- name: Bring the new LUNs online and initialize as GPT (first node only)
-  ansible.windows.win_shell: |
-    Get-Disk | Where-Object { $_.OperationalStatus -eq 'Offline' -or $_.PartitionStyle -eq 'RAW' } | ForEach-Object {
-      Set-Disk -Number $_.Number -IsOffline $false
-      if ($_.PartitionStyle -eq 'RAW') {
-        Initialize-Disk -Number $_.Number -PartitionStyle GPT
+- name: Validate explicit disk identities and existing volumes before any storage mutation
+  ansible.windows.win_powershell:
+    parameters:
+      QuorumId: "{{ iscsi_quorum_lun_unique_id | default('') }}"
+      DataId: "{{ iscsi_data_lun_unique_id | default('') }}"
+      QuorumLetter: "Q"
+      DataLetter: "S"
+    script: |
+      param([string]$QuorumId, [string]$DataId, [string]$QuorumLetter, [string]$DataLetter)
+      $ErrorActionPreference = 'Stop'
+      $Ansible.Changed = $false
+      if ([string]::IsNullOrWhiteSpace($QuorumId) -or [string]::IsNullOrWhiteSpace($DataId) -or $QuorumId -eq $DataId -or $QuorumLetter -eq $DataLetter) {
+          throw 'Configure distinct explicit disk UniqueIds and drive letters before provisioning.'
       }
-    }
-  register: online_result
-  changed_when: "online_result.stdout != ''"
+      $result = @()
+      foreach ($spec in @(@{Id=$QuorumId; Letter=$QuorumLetter; Label='Quorum'}, @{Id=$DataId; Letter=$DataLetter; Label='SQLData'})) {
+          $matches = @(Get-Disk | Where-Object { $_.UniqueId -eq $spec.Id })
+          if ($matches.Count -ne 1) { throw "Disk identity missing or ambiguous: $($spec.Id)" }
+          $disk = $matches[0]
+          if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.BusType -ne 'iSCSI') { throw 'Refusing unsafe disk target.' }
+          $occupied = @(Get-Partition | Where-Object { $_.DriveLetter -eq $spec.Letter })
+          if ($occupied.Count -gt 0 -and ($occupied.Count -ne 1 -or $occupied[0].DiskNumber -ne $disk.Number)) { throw 'Requested drive letter belongs to another disk.' }
+          if ($disk.PartitionStyle -ne 'RAW') {
+              if ($disk.IsOffline -or $occupied.Count -ne 1) { throw 'Existing disk requires manual inspection; refusing initialization.' }
+              $volume = Get-Volume -DriveLetter $spec.Letter
+              if ($volume.FileSystem -ne 'NTFS' -or $volume.FileSystemLabel -ne $spec.Label) { throw 'Existing volume does not match expected filesystem and label.' }
+          } elseif ($occupied.Count -gt 0) { throw 'Unexpected partition on RAW disk.' }
+          $result += @{UniqueId=$disk.UniqueId; Raw=($disk.PartitionStyle -eq 'RAW'); Letter=$spec.Letter; Label=$spec.Label}
+      }
+      $Ansible.Result = $result
+  register: verified_storage
   when: iscsi_initialize_disks | bool
 
-- name: Identify the quorum LUN (smaller disk) and data LUN (larger disk) by size
-  ansible.windows.win_shell: |
-    $disks = Get-Disk | Where-Object { $_.BusType -eq 'iSCSI' } | Sort-Object Size
-    [PSCustomObject]@{
-      QuorumDiskNumber = $disks[0].Number
-      DataDiskNumber   = $disks[1].Number
-    } | ConvertTo-Json
-  register: iscsi_disk_ids
-  changed_when: false
-  when: iscsi_initialize_disks | bool
-
-- name: Create and format the quorum partition (drive Q:)
-  community.windows.win_partition:
-    disk_number: "{{ (iscsi_disk_ids.stdout | from_json).QuorumDiskNumber }}"
-    partition_size: -1
-    drive_letter: "Q"
-  when: iscsi_initialize_disks | bool
-
-- name: Format quorum partition NTFS
-  community.windows.win_format:
-    drive_letter: "Q"
-    file_system: NTFS
-    new_label: "Quorum"
-  when: iscsi_initialize_disks | bool
-
-- name: Create and format the SQL data partition (drive S:)
-  community.windows.win_partition:
-    disk_number: "{{ (iscsi_disk_ids.stdout | from_json).DataDiskNumber }}"
-    partition_size: -1
-    drive_letter: "S"
-  when: iscsi_initialize_disks | bool
-
-- name: Format SQL data partition NTFS
-  community.windows.win_format:
-    drive_letter: "S"
-    file_system: NTFS
-    new_label: "SQLData"
-  when: iscsi_initialize_disks | bool
+- name: Provision only explicitly verified RAW disks
+  ansible.windows.win_powershell:
+    parameters:
+      DiskId: "{{ item.UniqueId }}"
+      Letter: "{{ item.Letter }}"
+      Label: "{{ item.Label }}"
+    script: |
+      param([string]$DiskId, [string]$Letter, [string]$Label)
+      $ErrorActionPreference = 'Stop'
+      $Ansible.Changed = $false
+      $matches = @(Get-Disk | Where-Object { $_.UniqueId -eq $DiskId })
+      if ($matches.Count -ne 1) { throw 'Disk identity changed after preflight.' }
+      $disk = $matches[0]
+      if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.PartitionStyle -ne 'RAW' -or $disk.BusType -ne 'iSCSI') { throw 'Disk no longer eligible for initialization.' }
+      if (Get-Partition | Where-Object { $_.DriveLetter -eq $Letter }) { throw 'Drive letter already occupied.' }
+      if ($disk.IsOffline) { Set-Disk -UniqueId $DiskId -IsOffline $false }
+      $partition = Initialize-Disk -UniqueId $DiskId -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -DriveLetter $Letter
+      $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+      $Ansible.Changed = $true
+  loop: "{{ verified_storage.result | default([]) }}"
+  when: iscsi_initialize_disks | bool and item.Raw | bool
