@@ -4,57 +4,117 @@
 # (sql_server_fci_action=AddNode), set per-host in inventory/hosts.ini.
 #
 # HARD PREREQUISITE this role cannot satisfy: SQL Server installation
-# media must already be present at sql_server_media_path on the target —
+# media must already be present at sql_server_fci_sql_server_media_path on the target —
 # licensed software, not something this repo can download or embed. Mount
 # an ISO or robocopy extracted setup files there before running this role.
 
 - name: Verify SQL Server setup media is present
   ansible.windows.win_stat:
-    path: "{{ sql_server_media_path }}\\setup.exe"
-  register: setup_exe_check
+    path: "{{ sql_server_fci_sql_server_media_path }}\\setup.exe"
+  register: sql_server_fci_setup_exe_check
 
 - name: Fail early with a clear message if media is missing
   ansible.builtin.fail:
     msg: >-
-      SQL Server setup.exe not found at {{ sql_server_media_path }}.
+      SQL Server setup.exe not found at {{ sql_server_fci_sql_server_media_path }}.
       Mount the installation media (ISO or extracted files) there before
       running this role — see the root README's SQL Server FCI section.
-  when: not setup_exe_check.stat.exists
+  when: not sql_server_fci_setup_exe_check.stat.exists
 
-- name: Template ConfigurationFile.ini for InstallFailoverCluster (sql01)
-  ansible.windows.win_template:
-    src: ConfigurationFile-InstallFailoverCluster.ini.j2
-    dest: 'C:\Windows\Temp\ConfigurationFile.ini'
-  when: sql_server_fci_action == "InstallFailoverCluster"
+- name: Require exact SQL lab validation and protected staging prerequisites
+  ansible.builtin.assert:
+    that:
+      - sql_fci_lab_validated | default(false) | bool
+      - sql_server_fci_action in ['InstallFailoverCluster', 'AddNode']
+      - sql_server_fci_sql_server_instance_name == 'MSSQLSERVER'
+      - sql_secret_staging_directory | default('') | length > 0
+      - sql_server_fci_sql_service_account_password is match('^[^"\r\n]+\Z')
+      - sql_server_fci_sql_agent_service_account_password is match('^[^"\r\n]+\Z')
+      - sql_server_fci_sql_service_account_password != 'CHANGE_ME_VIA_ANSIBLE_VAULT'
+      - sql_server_fci_sql_agent_service_account_password != 'CHANGE_ME_VIA_ANSIBLE_VAULT'
+    fail_msg: "Validate exact setup-media parameters, disk/network resource names and restore in a disposable lab. Supply a protected secret staging directory and vault secrets."
+  no_log: true
 
-- name: Template ConfigurationFile.ini for AddNode (sql02)
-  ansible.windows.win_template:
-    src: ConfigurationFile-AddNode.ini.j2
-    dest: 'C:\Windows\Temp\ConfigurationFile.ini'
-  when: sql_server_fci_action == "AddNode"
+- name: Validate staging ACL before writing secrets
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      Path: "{{ sql_secret_staging_directory }}"
+    script: |
+      [CmdletBinding(SupportsShouldProcess)]
+      param([string]$Path)
+      $Ansible.Changed = $false
+      $dir = Get-Item -LiteralPath $Path -ErrorAction Stop
+      if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Staging parent must be a real directory.' }
+      $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+      $allowed = @('S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+      if (-not $acl.AreAccessRulesProtected) { throw 'Staging directory must have reviewed protected ACLs.' }
+      if ($allowed -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'Unapproved staging directory owner.' }
+      $fileRules = @($acl.Access | Where-Object {
+          $_.AccessControlType -eq 'Allow' -and ($_.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit)
+      })
+      if (-not $fileRules.Count) { throw 'Staging ACL must be inherited by new config files.' }
+      foreach ($ace in $acl.Access) {
+        $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        if ($ace.AccessControlType -eq 'Allow' -and $allowed -notcontains $sid) { throw 'Staging directory grants access to an unapproved principal.' }
+      }
 
 - name: Check whether this instance is already installed
   ansible.windows.win_service_info:
-    name: "MSSQLSERVER"
-  register: sql_service_check
+    name: MSSQLSERVER
+  register: sql_server_fci_sql_service_check
 
-- name: Run SQL Server setup (this takes several minutes — no live progress output)
-  ansible.windows.win_command: >
-    {{ sql_server_media_path }}\setup.exe
-    /ConfigurationFile=C:\Windows\Temp\ConfigurationFile.ini
-  register: sql_setup_result
-  when: sql_service_check.services | length == 0
-  # Setup logs its own detailed log under
-  # C:\Program Files\Microsoft SQL Server\<version>\Setup Bootstrap\Log\
-  # on the target — check there first if this task fails; the Ansible
-  # return code alone won't explain a setup.exe failure in useful detail.
-  failed_when: sql_setup_result.rc is defined and sql_setup_result.rc not in [0, 3010]
+- name: Verify the clustered SQL resource before joining another node
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      Cluster: "{{ windows_failover_cluster_wsfc_cluster_name }}"
+      Group: "SQL Server ({{ sql_server_fci_sql_server_instance_name }})"
+    script: |
+      [CmdletBinding(SupportsShouldProcess)]
+      param([string]$Cluster, [string]$Group)
+      $Ansible.Changed = $false
+      $role = Get-ClusterGroup -Cluster $Cluster -Name $Group -ErrorAction Stop
+      $engine = @($role | Get-ClusterResource | Where-Object ResourceType -eq 'SQL Server')
+      if ($role.State -ne 'Online' -or $engine.Count -ne 1 -or $engine[0].State -ne 'Online') {
+          throw 'Expected SQL FCI group and engine must be online before AddNode.'
+      }
+  when: sql_server_fci_action == 'AddNode'
 
-- name: Reboot if setup requested it (rc 3010)
+- name: Run setup and remove its private configuration on the target
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      Directory: "{{ sql_secret_staging_directory }}"
+      Setup: "{{ sql_server_fci_sql_server_media_path }}\\setup.exe"
+    sensitive_parameters:
+      - name: Configuration
+        value: "{{ lookup('ansible.builtin.template', 'ConfigurationFile-' ~ sql_server_fci_action ~ '.ini.j2') }}"
+    script: |
+      param([string]$Directory, [string]$Setup, [securestring]$Configuration)
+      $path = Join-Path $Directory ('sql-fci-' + [guid]::NewGuid().ToString('N') + '.ini')
+      $handle = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+      try {
+          $writer = [IO.StreamWriter]::new($handle, [Text.Encoding]::Unicode)
+          try {
+              $writer.Write(([pscredential]::new('setup', $Configuration)).GetNetworkCredential().Password)
+          } finally {
+              $writer.Dispose()
+          }
+          & $Setup "/ConfigurationFile=$path" | Out-Null
+          $code = $LASTEXITCODE
+          if ($code -notin 0, 3010) { throw "SQL setup failed with exit $code." }
+          $Ansible.Result = $code
+          $Ansible.Changed = $true
+      } finally {
+          $handle.Dispose()
+          [IO.File]::Delete($path)
+      }
+  when: sql_server_fci_sql_service_check.services | length == 0
+  no_log: true
+  diff: false
+  register: sql_server_fci_sql_setup_result
+
+- name: Reboot if setup requested it
   ansible.windows.win_reboot:
-  when: sql_setup_result is defined and sql_setup_result.rc is defined and sql_setup_result.rc == 3010
-
-- name: Clean up ConfigurationFile.ini (contains service account passwords)
-  ansible.windows.win_file:
-    path: 'C:\Windows\Temp\ConfigurationFile.ini'
-    state: absent
+  when: sql_server_fci_sql_setup_result.result | default(0) | int == 3010
