@@ -28,6 +28,8 @@
       - sql_server_fci_action in ['InstallFailoverCluster', 'AddNode']
       - sql_server_fci_sql_server_instance_name == 'MSSQLSERVER'
       - sql_secret_staging_directory | default('') | length > 0
+      - sql_server_fci_sql_service_account_password is match('^[^"\r\n]+\Z')
+      - sql_server_fci_sql_agent_service_account_password is match('^[^"\r\n]+\Z')
       - sql_server_fci_sql_service_account_password != 'CHANGE_ME_VIA_ANSIBLE_VAULT'
       - sql_server_fci_sql_agent_service_account_password != 'CHANGE_ME_VIA_ANSIBLE_VAULT'
     fail_msg: "Validate exact setup-media parameters, disk/network resource names and restore in a disposable lab. Supply a protected secret staging directory and vault secrets."
@@ -47,6 +49,11 @@
       $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
       $allowed = @('S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
       if (-not $acl.AreAccessRulesProtected) { throw 'Staging directory must have reviewed protected ACLs.' }
+      if ($allowed -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'Unapproved staging directory owner.' }
+      $fileRules = @($acl.Access | Where-Object {
+          $_.AccessControlType -eq 'Allow' -and ($_.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit)
+      })
+      if (-not $fileRules.Count) { throw 'Staging ACL must be inherited by new config files.' }
       foreach ($ace in $acl.Access) {
         $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
         if ($ace.AccessControlType -eq 'Allow' -and $allowed -notcontains $sid) { throw 'Staging directory grants access to an unapproved principal.' }
@@ -57,40 +64,57 @@
     name: MSSQLSERVER
   register: sql_server_fci_sql_service_check
 
-- name: Stage setup secrets only for installation and remove them on every result
+- name: Verify the clustered SQL resource before joining another node
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      Cluster: "{{ windows_failover_cluster_wsfc_cluster_name }}"
+      Group: "SQL Server ({{ sql_server_fci_sql_server_instance_name }})"
+    script: |
+      [CmdletBinding(SupportsShouldProcess)]
+      param([string]$Cluster, [string]$Group)
+      $Ansible.Changed = $false
+      $role = Get-ClusterGroup -Cluster $Cluster -Name $Group -ErrorAction Stop
+      $engine = @($role | Get-ClusterResource | Where-Object ResourceType -eq 'SQL Server')
+      if ($role.State -ne 'Online' -or $engine.Count -ne 1 -or $engine[0].State -ne 'Online') {
+          throw 'Expected SQL FCI group and engine must be online before AddNode.'
+      }
+  when: sql_server_fci_action == 'AddNode'
+
+- name: Run setup and remove its private configuration on the target
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      Directory: "{{ sql_secret_staging_directory }}"
+      Setup: "{{ sql_server_fci_sql_server_media_path }}\\setup.exe"
+    sensitive_parameters:
+      - name: Configuration
+        value: "{{ lookup('ansible.builtin.template', 'ConfigurationFile-' ~ sql_server_fci_action ~ '.ini.j2') }}"
+    script: |
+      param([string]$Directory, [string]$Setup, [securestring]$Configuration)
+      $path = Join-Path $Directory ('sql-fci-' + [guid]::NewGuid().ToString('N') + '.ini')
+      $handle = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+      try {
+          $writer = [IO.StreamWriter]::new($handle, [Text.Encoding]::Unicode)
+          try {
+              $writer.Write(([pscredential]::new('setup', $Configuration)).GetNetworkCredential().Password)
+          } finally {
+              $writer.Dispose()
+          }
+          & $Setup "/ConfigurationFile=$path" | Out-Null
+          $code = $LASTEXITCODE
+          if ($code -notin 0, 3010) { throw "SQL setup failed with exit $code." }
+          $Ansible.Result = $code
+          $Ansible.Changed = $true
+      } finally {
+          $handle.Dispose()
+          [IO.File]::Delete($path)
+      }
   when: sql_server_fci_sql_service_check.services | length == 0
-  block:
-    - name: Allocate unique configuration file
-      ansible.windows.win_tempfile:
-        path: "{{ sql_secret_staging_directory }}"
-        prefix: sql-fci-
-        suffix: .ini
-        state: file
-      register: sql_server_fci_sql_config_file
-
-    - name: Render the selected configuration without logging secrets or diffs
-      ansible.windows.win_template:
-        src: "ConfigurationFile-{{ sql_server_fci_action }}.ini.j2"
-        dest: "{{ sql_server_fci_sql_config_file.path }}"
-      no_log: true
-      diff: false
-
-    - name: Run SQL Server setup using the protected configuration
-      ansible.windows.win_command:
-        argv:
-          - "{{ sql_server_fci_sql_server_media_path }}\\setup.exe"
-          - "/ConfigurationFile={{ sql_server_fci_sql_config_file.path }}"
-      register: sql_server_fci_sql_setup_result
-      failed_when: sql_server_fci_sql_setup_result.rc not in [0, 3010]
-      no_log: true
-  always:
-    - name: Remove this run's password-bearing configuration
-      ansible.windows.win_file:
-        path: "{{ sql_server_fci_sql_config_file.path }}"
-        state: absent
-      when: sql_server_fci_sql_config_file.path is defined
-      no_log: true
+  no_log: true
+  diff: false
+  register: sql_server_fci_sql_setup_result
 
 - name: Reboot if setup requested it
   ansible.windows.win_reboot:
-  when: sql_server_fci_sql_setup_result.rc | default(0) == 3010
+  when: sql_server_fci_sql_setup_result.result | default(0) | int == 3010

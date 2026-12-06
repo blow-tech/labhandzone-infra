@@ -17,3 +17,4 @@ ansible/*.retry
 *.swp
 
 /tests/storage-preflight.fixture.ps1
+/tests/sql-setup.fixture.ps1

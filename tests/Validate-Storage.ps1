@@ -23,3 +23,33 @@ foreach($bad in @('[]',$valid.Replace('approved-b','unrelated'),$valid.Replace('
 $global:FixtureBoot=$true;$failed=$false;try{& $scriptPath -ManifestJson $valid}catch{$failed=$true}
 if(-not $failed){throw 'Boot disk was accepted'}
 Write-Output 'PASS exact disk identity, unrelated RAW disk, duplicate/size/empty manifest and boot-disk rejection.'
+
+$setupScript = Join-Path $PSScriptRoot 'sql-setup.fixture.ps1'
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('fci-test-' + [guid]::NewGuid())
+$null = New-Item -Path $stage -ItemType Directory
+$fixtureConfig = ConvertTo-SecureString 'fixture only' -AsPlainText -Force
+function Invoke-FixtureSetup($argument) {
+    $ini = $argument.Substring('/ConfigurationFile='.Length)
+    if ([IO.File]::ReadAllText($ini) -ne 'fixture only') { throw 'Unexpected fixture content' }
+    $global:FixtureSetupRan = $true
+    $global:LASTEXITCODE = $global:FixtureSetupExit
+}
+try {
+    foreach ($exitCode in 0, 3010, 17) {
+        $global:FixtureSetupRan = $false
+        $global:FixtureSetupExit = $exitCode
+        $failed = $false
+        try {
+            & $setupScript -Directory $stage -Setup Invoke-FixtureSetup -Configuration $fixtureConfig
+        } catch {
+            if ($_.Exception.Message -notmatch 'exit 17') { throw }
+            $failed = $true
+        }
+        if (-not $global:FixtureSetupRan -or $failed -ne ($exitCode -eq 17)) { throw 'Incorrect setup outcome' }
+        if (@(Get-ChildItem -LiteralPath $stage -Force).Count) { throw 'Setup left a configuration file' }
+        if (-not $failed -and $Ansible.Result -ne $exitCode) { throw 'Lost setup exit or reboot code' }
+    }
+    Write-Output 'PASS SQL setup success, reboot and failure cleanup.'
+} finally {
+    Remove-Item -LiteralPath $stage -Force -Recurse
+}

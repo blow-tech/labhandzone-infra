@@ -22,10 +22,10 @@
       if ($entries.Count -ne 2) { throw 'Supply exactly two reviewed volume mappings.' }
       $seen = @{}
       foreach ($e in $entries) {
-        if (-not $e.UniqueId -or $e.DriveLetter -notmatch '^[D-Z]$' -or $seen.ContainsKey([string]$e.UniqueId)) { throw 'Invalid or duplicate mapping.' }
+        if ([string]::IsNullOrWhiteSpace($e.UniqueId) -or $e.DriveLetter -notmatch '^[D-Z]$' -or $seen.ContainsKey([string]$e.UniqueId)) { throw 'Invalid or duplicate mapping.' }
         $seen[[string]$e.UniqueId] = $true
         $disks = @(Get-Disk -ErrorAction Stop | Where-Object { $_.UniqueId -ceq $e.UniqueId })
-        if ($disks.Count -ne 1 -or $disks[0].IsBoot -or $disks[0].IsSystem -or $disks[0].PartitionStyle -eq 'RAW' -or $disks[0].IsOffline -or $disks[0].IsReadOnly) { throw 'Storage must be pre-provisioned, online and non-system.' }
+        if ($disks.Count -ne 1 -or $disks[0].IsBoot -or $disks[0].IsSystem -or $disks[0].BusType -eq 'iSCSI' -or $disks[0].PartitionStyle -eq 'RAW' -or $disks[0].IsOffline -or $disks[0].IsReadOnly) { throw 'Storage must be pre-provisioned, online and non-system.' }
         if ([long]$e.SizeBytes -le 0 -or $disks[0].Size -ne [long]$e.SizeBytes) { throw 'Disk capacity does not match approved manifest.' }
         $part = @(Get-Partition -DriveLetter $e.DriveLetter -ErrorAction Stop)
         if ($part.Count -ne 1 -or $part[0].DiskNumber -ne $disks[0].Number) { throw 'Drive letter maps to an unexpected disk.' }

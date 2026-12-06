@@ -52,7 +52,7 @@
   changed_when: true
 
 # Initializing/formatting shared LUNs must be a separately reviewed storage change.
-- name: Validate explicitly mapped and already provisioned LUNs on the initialization node
+- name: Validate explicitly mapped and already provisioned LUNs on every SQL node
   ansible.windows.win_powershell:
     error_action: stop
     parameters:
@@ -66,9 +66,8 @@
       if ($entries.Count -ne 2) { throw 'Exactly two reviewed LUN mappings are required.' }
       $ids = @{}
       foreach ($e in $entries) {
-        if (-not $e.UniqueId -or $ids.ContainsKey([string]$e.UniqueId)) { throw 'Invalid/duplicate LUN identity.' }
+        if ([string]::IsNullOrWhiteSpace($e.UniqueId) -or [long]$e.SizeBytes -le 0 -or $ids.ContainsKey([string]$e.UniqueId)) { throw 'Invalid/duplicate LUN identity.' }
         $ids[[string]$e.UniqueId] = $true
         $disks = @(Get-Disk -ErrorAction Stop | Where-Object { $_.UniqueId -ceq $e.UniqueId })
         if ($disks.Count -ne 1 -or $disks[0].BusType -ne 'iSCSI' -or $disks[0].IsBoot -or $disks[0].IsSystem -or $disks[0].PartitionStyle -eq 'RAW' -or $disks[0].Size -ne [long]$e.SizeBytes) { throw 'Unexpected or unprovisioned LUN.' }
       }
-  when: iscsi_initiator_iscsi_initialize_disks | bool
