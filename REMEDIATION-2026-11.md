@@ -73,3 +73,11 @@ Validation update: local yamllint, Ansible syntax check and ansible-lint basic p
 WinRM certificate validation now defaults to validate and the vSphere tfvars example disables unverified SSL. Provision trusted certificates before applying. Domain/DSRM secret preflights reject unchanged placeholders; supply protected Vault values under the migrated names.
 
 December follow-up. Both SQL nodes validate the LUN manifest. The SQL plays require one installer and the complete SQL inventory. AddNode checks the live cluster group and SQL engine state. The target writes the INI in its protected staging directory and removes it in a local finally block. Setup exit 3010 requests a reboot. An interrupted host can still leave a file. Passwords containing quotes or line breaks cannot be represented by these templates. Inspect staging during recovery and validate setup against the intended Windows and SQL versions.
+
+## Preparing fresh lab disks
+
+The optional local Windows script `scripts/Initialize-LabStorage.ps1` preserves blank-disk provisioning as a separate change. The regular Ansible playbook validates provisioned storage. Prepare the file-server disks first. After connecting the iSCSI target, run the initiator step on the designated first node with exclusive access to both new LUNs.
+
+Use a reviewed JSON manifest with `ComputerName`, `Role` (`Target` or `Initiator`), and exactly two `Disks`. Each disk entry requires its exact `UniqueId`, `SizeBytes`, `BusType`, uppercase `DriveLetter` and NTFS `Label`. For an initiator add the exact `TargetIqn` and use bus type `iSCSI`. Check the mapping against storage inventory and the role drive letters. For shared media confirm every other initiator is fenced before proceeding.
+
+Run locally as a storage administrator. Preview with `./scripts/Initialize-LabStorage.ps1 -ManifestPath ./reviewed-disks.json`. Supply `-Apply -WhatIf` to exercise confirmation, or `-Apply` to confirm each RAW disk interactively. Applying initializes GPT and creates a volume. Verify backups and disk identity first. A partially initialized disk causes a stop for inspection. A matching completed volume is skipped on repeat runs.

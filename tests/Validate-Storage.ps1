@@ -55,3 +55,5 @@ try {
     $global:LASTEXITCODE = $previousNativeExit
     Remove-Item -LiteralPath $stage -Force -Recurse
 }
+
+& (Join-Path $PSScriptRoot 'Validate-Provisioning.ps1')
