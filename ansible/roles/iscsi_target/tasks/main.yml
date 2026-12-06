@@ -5,7 +5,41 @@
 # [5, 100]) into iSCSI-served LUNs for the WSFC quorum and SQL FCI shared
 # data, exposed only to the SQL cluster nodes' IPs.
 #
-# Configure explicit physical disk UniqueIds before provisioning. Existing unexpected disks are never formatted.
+# Storage provisioning is intentionally separate. This role validates a reviewed
+# UniqueId/size/drive-letter manifest; it never initializes or formats disks.
+
+- name: Validate pre-provisioned storage by immutable identity before changing this host
+  ansible.windows.win_powershell:
+    error_action: stop
+    parameters:
+      ManifestJson: "{{ iscsi_target_volume_manifest | default([]) | to_json }}"
+    script: |
+      [CmdletBinding(SupportsShouldProcess)]
+      param([string]$ManifestJson)
+      $Ansible.Changed = $false
+      $entries = ConvertFrom-Json -InputObject $ManifestJson
+      $entries = @($entries)
+      if ($entries.Count -ne 2) { throw 'Supply exactly two reviewed volume mappings.' }
+      $seen = @{}
+      foreach ($e in $entries) {
+        if ([string]::IsNullOrWhiteSpace($e.UniqueId) -or $e.DriveLetter -notmatch '^[D-Z]$' -or $seen.ContainsKey([string]$e.UniqueId)) { throw 'Invalid or duplicate mapping.' }
+        $seen[[string]$e.UniqueId] = $true
+        $disks = @(Get-Disk -ErrorAction Stop | Where-Object { $_.UniqueId -ceq $e.UniqueId })
+        if ($disks.Count -ne 1 -or $disks[0].IsBoot -or $disks[0].IsSystem -or $disks[0].BusType -eq 'iSCSI' -or $disks[0].PartitionStyle -eq 'RAW' -or $disks[0].IsOffline -or $disks[0].IsReadOnly) { throw 'Storage must be pre-provisioned, online and non-system.' }
+        if ([long]$e.SizeBytes -le 0 -or $disks[0].Size -ne [long]$e.SizeBytes) { throw 'Disk capacity does not match approved manifest.' }
+        $part = @(Get-Partition -DriveLetter $e.DriveLetter -ErrorAction Stop)
+        if ($part.Count -ne 1 -or $part[0].DiskNumber -ne $disks[0].Number) { throw 'Drive letter maps to an unexpected disk.' }
+        $vol = Get-Volume -DriveLetter $e.DriveLetter -ErrorAction Stop
+        if ($vol.FileSystem -ne 'NTFS' -or $vol.HealthStatus -ne 'Healthy') { throw 'Expected healthy NTFS volume.' }
+      }
+  register: iscsi_target_storage_preflight
+
+- name: Require role drive letters to match the reviewed manifest
+  ansible.builtin.assert:
+    that:
+      - iscsi_target_volume_manifest | map(attribute='DriveLetter') | sort | list == [iscsi_target_iscsi_quorum_drive_letter, iscsi_target_iscsi_data_drive_letter] | sort
+      - iscsi_target_iscsi_allowed_initiator_ips | length > 0
+    fail_msg: "Provide exact reviewed disks, volume letters and initiator addresses."
 
 - name: Install iSCSI Target Server role
   ansible.windows.win_feature:
@@ -18,96 +52,44 @@
   ansible.windows.win_reboot:
   when: iscsi_target_feature.reboot_required
 
-- name: Validate explicit disk identities and existing volumes before any storage mutation
-  ansible.windows.win_powershell:
-    parameters:
-      QuorumId: "{{ iscsi_quorum_disk_unique_id | default('') }}"
-      DataId: "{{ iscsi_data_disk_unique_id | default('') }}"
-      QuorumLetter: "{{ iscsi_quorum_drive_letter }}"
-      DataLetter: "{{ iscsi_data_drive_letter }}"
-    script: |
-      param([string]$QuorumId, [string]$DataId, [string]$QuorumLetter, [string]$DataLetter)
-      $ErrorActionPreference = 'Stop'
-      $Ansible.Changed = $false
-      if ([string]::IsNullOrWhiteSpace($QuorumId) -or [string]::IsNullOrWhiteSpace($DataId) -or $QuorumId -eq $DataId -or $QuorumLetter -eq $DataLetter) {
-          throw 'Configure distinct explicit disk UniqueIds and drive letters before provisioning.'
-      }
-      $result = @()
-      foreach ($spec in @(@{Id=$QuorumId; Letter=$QuorumLetter; Label='Quorum'}, @{Id=$DataId; Letter=$DataLetter; Label='SQLData'})) {
-          $matches = @(Get-Disk | Where-Object { $_.UniqueId -eq $spec.Id })
-          if ($matches.Count -ne 1) { throw "Disk identity missing or ambiguous: $($spec.Id)" }
-          $disk = $matches[0]
-          if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.BusType -eq 'iSCSI') { throw 'Refusing unsafe disk target.' }
-          $occupied = @(Get-Partition | Where-Object { $_.DriveLetter -eq $spec.Letter })
-          if ($occupied.Count -gt 0 -and ($occupied.Count -ne 1 -or $occupied[0].DiskNumber -ne $disk.Number)) { throw 'Requested drive letter belongs to another disk.' }
-          if ($disk.PartitionStyle -ne 'RAW') {
-              if ($disk.IsOffline -or $occupied.Count -ne 1) { throw 'Existing disk requires manual inspection; refusing initialization.' }
-              $volume = Get-Volume -DriveLetter $spec.Letter
-              if ($volume.FileSystem -ne 'NTFS' -or $volume.FileSystemLabel -ne $spec.Label) { throw 'Existing volume does not match expected filesystem and label.' }
-          } elseif ($occupied.Count -gt 0) { throw 'Unexpected partition on RAW disk.' }
-          $result += @{UniqueId=$disk.UniqueId; Raw=($disk.PartitionStyle -eq 'RAW'); Letter=$spec.Letter; Label=$spec.Label}
-      }
-      $Ansible.Result = $result
-  register: verified_storage
-  
-
-- name: Provision only explicitly verified RAW disks
-  ansible.windows.win_powershell:
-    parameters:
-      DiskId: "{{ item.UniqueId }}"
-      Letter: "{{ item.Letter }}"
-      Label: "{{ item.Label }}"
-    script: |
-      param([string]$DiskId, [string]$Letter, [string]$Label)
-      $ErrorActionPreference = 'Stop'
-      $Ansible.Changed = $false
-      $matches = @(Get-Disk | Where-Object { $_.UniqueId -eq $DiskId })
-      if ($matches.Count -ne 1) { throw 'Disk identity changed after preflight.' }
-      $disk = $matches[0]
-      if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.PartitionStyle -ne 'RAW' -or $disk.BusType -eq 'iSCSI') { throw 'Disk no longer eligible for initialization.' }
-      if (Get-Partition | Where-Object { $_.DriveLetter -eq $Letter }) { throw 'Drive letter already occupied.' }
-      if ($disk.IsOffline) { Set-Disk -UniqueId $DiskId -IsOffline $false }
-      $partition = Initialize-Disk -UniqueId $DiskId -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -DriveLetter $Letter
-      $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel $Label -Confirm:$false | Out-Null
-      $Ansible.Changed = $true
-  loop: "{{ verified_storage.result | default([]) }}"
-  when: item.Raw | bool
-
 - name: Create iSCSI virtual disk directories
   ansible.windows.win_file:
     path: "{{ item }}:\\iSCSIVirtualDisks"
     state: directory
   loop:
-    - "{{ iscsi_quorum_drive_letter }}"
-    - "{{ iscsi_data_drive_letter }}"
+    - "{{ iscsi_target_iscsi_quorum_drive_letter }}"
+    - "{{ iscsi_target_iscsi_data_drive_letter }}"
 
 - name: Create iSCSI virtual disk (quorum)
   ansible.windows.win_shell: |
-    if (-not (Get-IscsiVirtualDisk -Path '{{ iscsi_quorum_drive_letter }}:\iSCSIVirtualDisks\quorum.vhdx' -ErrorAction SilentlyContinue)) {
-      New-IscsiVirtualDisk -Path '{{ iscsi_quorum_drive_letter }}:\iSCSIVirtualDisks\quorum.vhdx' -Size {{ (iscsi_quorum_disk_size_gb | int - 1) }}GB
+    $ErrorActionPreference = 'Stop'
+    if (-not (Get-IscsiVirtualDisk -Path '{{ iscsi_target_iscsi_quorum_drive_letter }}:\iSCSIVirtualDisks\quorum.vhdx' -ErrorAction SilentlyContinue)) {
+      New-IscsiVirtualDisk -Path '{{ iscsi_target_iscsi_quorum_drive_letter }}:\iSCSIVirtualDisks\quorum.vhdx' -Size {{ (iscsi_target_iscsi_quorum_disk_size_gb | int - 1) }}GB
       Write-Output "created"
     } else {
       Write-Output "already exists"
     }
-  register: quorum_vdisk_result
-  changed_when: "'created' in quorum_vdisk_result.stdout"
+  register: iscsi_target_quorum_vdisk_result
+  changed_when: "'created' in iscsi_target_quorum_vdisk_result.stdout"
 
 - name: Create iSCSI virtual disk (SQL data)
   ansible.windows.win_shell: |
-    if (-not (Get-IscsiVirtualDisk -Path '{{ iscsi_data_drive_letter }}:\iSCSIVirtualDisks\sqldata.vhdx' -ErrorAction SilentlyContinue)) {
-      New-IscsiVirtualDisk -Path '{{ iscsi_data_drive_letter }}:\iSCSIVirtualDisks\sqldata.vhdx' -Size {{ (iscsi_data_disk_size_gb | int - 1) }}GB
+    $ErrorActionPreference = 'Stop'
+    if (-not (Get-IscsiVirtualDisk -Path '{{ iscsi_target_iscsi_data_drive_letter }}:\iSCSIVirtualDisks\sqldata.vhdx' -ErrorAction SilentlyContinue)) {
+      New-IscsiVirtualDisk -Path '{{ iscsi_target_iscsi_data_drive_letter }}:\iSCSIVirtualDisks\sqldata.vhdx' -Size {{ (iscsi_target_iscsi_data_disk_size_gb | int - 1) }}GB
       Write-Output "created"
     } else {
       Write-Output "already exists"
     }
-  register: data_vdisk_result
-  changed_when: "'created' in data_vdisk_result.stdout"
+  register: iscsi_target_data_vdisk_result
+  changed_when: "'created' in iscsi_target_data_vdisk_result.stdout"
 
 - name: Create iSCSI server target, scoped to the SQL cluster nodes only
   ansible.windows.win_shell: |
+    $ErrorActionPreference = 'Stop'
     if (-not (Get-IscsiServerTarget -TargetName '{{ iscsi_target_name }}' -ErrorAction SilentlyContinue)) {
       New-IscsiServerTarget -TargetName '{{ iscsi_target_name }}' `
-        -InitiatorIds {{ iscsi_allowed_initiator_ips | map('regex_replace', '^(.*)$', "'IPAddress:\1'") | join(',') }}
+        -InitiatorIds {{ iscsi_target_iscsi_allowed_initiator_ips | map('regex_replace', '^(.*)$', "'IPAddress:\1'") | join(',') }}
       Write-Output "created"
     } else {
       Write-Output "already exists"
@@ -117,6 +99,7 @@
 
 - name: Map virtual disks to the iSCSI target
   ansible.windows.win_shell: |
+    $ErrorActionPreference = 'Stop'
     $mapped = Get-IscsiVirtualDiskTargetMapping -TargetName '{{ iscsi_target_name }}' -ErrorAction SilentlyContinue
     if (-not ($mapped | Where-Object { $_.Path -eq '{{ item }}' })) {
       Add-IscsiVirtualDiskTargetMapping -TargetName '{{ iscsi_target_name }}' -Path '{{ item }}'
@@ -125,7 +108,7 @@
       Write-Output "already mapped"
     }
   loop:
-    - "{{ iscsi_quorum_drive_letter }}:\\iSCSIVirtualDisks\\quorum.vhdx"
-    - "{{ iscsi_data_drive_letter }}:\\iSCSIVirtualDisks\\sqldata.vhdx"
-  register: mapping_result
-  changed_when: "'mapped' in mapping_result.stdout"
+    - "{{ iscsi_target_iscsi_quorum_drive_letter }}:\\iSCSIVirtualDisks\\quorum.vhdx"
+    - "{{ iscsi_target_iscsi_data_drive_letter }}:\\iSCSIVirtualDisks\\sqldata.vhdx"
+  register: iscsi_target_mapping_result
+  changed_when: "iscsi_target_mapping_result.stdout | trim == 'mapped'"

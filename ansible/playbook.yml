@@ -37,28 +37,30 @@
   roles:
     - windows_failover_cluster
 
-- name: "Phase 6a: Install first SQL FCI node"
+- name: "Phase 6: Install SQL Server as a Failover Cluster Instance"
   hosts: sql_nodes
   any_errors_fatal: true
-  tasks:
-    - name: Install initial cluster instance
-      ansible.builtin.include_role:
-        name: sql_server_fci
-      when: sql_server_fci_action == 'InstallFailoverCluster'
-
-- name: "Phase 6b: Add remaining SQL FCI nodes"
-  hosts: sql_nodes
   serial: 1
-  any_errors_fatal: true
-  tasks:
-    - name: Verify first node is included and its service exists
+  pre_tasks:
+    - name: Require one first node and the full SQL inventory
       ansible.builtin.assert:
         that:
-          - groups['sql_nodes'] | select('in', ansible_play_hosts_all) | list | length == groups['sql_nodes'] | length
-        fail_msg: Run SQL FCI installation with the complete sql_nodes group.
-    - name: Add node to existing cluster instance
-      ansible.builtin.include_role:
-        name: sql_server_fci
+          - ansible_play_hosts_all | sort == groups['sql_nodes'] | sort
+          - actions | select('equalto', 'InstallFailoverCluster') | list | length == 1
+          - actions | difference(['AddNode', 'InstallFailoverCluster']) | length == 0
+        fail_msg: "Run with the complete sql_nodes group and one explicitly designated first node."
+      vars:
+        actions: "{{ groups['sql_nodes'] | map('extract', hostvars, 'sql_server_fci_action') | list }}"
+  roles:
+    - role: sql_server_fci
+      when: sql_server_fci_action == 'InstallFailoverCluster'
+
+- name: "Phase 6b: Add nodes only after first-node setup completes"
+  hosts: sql_nodes
+  any_errors_fatal: true
+  serial: 1
+  roles:
+    - role: sql_server_fci
       when: sql_server_fci_action == 'AddNode'
 
 - name: "Phase 7: Stand up WSUS"
