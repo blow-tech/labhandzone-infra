@@ -27,6 +27,7 @@ Write-Output 'PASS exact disk identity, unrelated RAW disk, duplicate/size/empty
 $setupScript = Join-Path $PSScriptRoot 'sql-setup.fixture.ps1'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('fci-test-' + [guid]::NewGuid())
 $null = New-Item -Path $stage -ItemType Directory
+$previousNativeExit = $global:LASTEXITCODE
 $fixtureConfig = ConvertTo-SecureString 'fixture only' -AsPlainText -Force
 function Invoke-FixtureSetup($argument) {
     $ini = $argument.Substring('/ConfigurationFile='.Length)
@@ -51,5 +52,6 @@ try {
     }
     Write-Output 'PASS SQL setup success, reboot and failure cleanup.'
 } finally {
+    $global:LASTEXITCODE = $previousNativeExit
     Remove-Item -LiteralPath $stage -Force -Recurse
 }
